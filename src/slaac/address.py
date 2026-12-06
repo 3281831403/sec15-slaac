@@ -12,7 +12,7 @@ DEFAULT_POLICY = "strict"
 LIFECYCLES = ("tentative", "preferred", "deprecated", "invalid")
 MAX_HOSTS = 16
 MAX_NAME = 16
-MAX_DOMAIN = 253
+MAX_DOMAIN = 255
 MAX_DOMAIN_LABELS = 4
 PREFIX_HEX = 16
 IID_HEX = 16
@@ -76,8 +76,6 @@ def _domain(value):
 
 
 def _mac(value):
-    if isinstance(value, str):
-        value = value.lower()
     if not isinstance(value, str) or not value.isascii():
         raise ValueError(ERROR)
     groups = value.split(":")
@@ -89,7 +87,7 @@ def _mac(value):
     octets = [int(group, 16) for group in groups]
     if not any(octets):
         raise ValueError(ERROR)
-    if octets[5] & 0x01:
+    if octets[0] & 0x01:
         raise ValueError(ERROR)
     return value
 
@@ -123,7 +121,7 @@ def parse_config(document):
     if not isinstance(dad, dict) or set(dad) != {"transmits"}:
         raise ValueError(ERROR)
     transmits = _count(dad["transmits"], 1, MAX_TRANSMITS)
-    preferred = _count(document["preferred"], 1, MAX_ELAPSED)
+    preferred = _count(document["preferred"], 1, MAX_ELAPSED - 1)
     valid = _count(document["valid"], preferred + 1, MAX_ELAPSED)
     if transmits * DAD_UNIT_MS > preferred:
         raise ValueError(ERROR)
@@ -158,8 +156,8 @@ def eui64(mac):
     """Derive the modified EUI-64 interface identifier from one MAC."""
     address = _mac(mac).replace(":", "")
     octets = bytes.fromhex(address)
-    first = octets[0] ^ 0x04
-    return "%02x%02x%02x%s" % (first, octets[1], octets[2], octets[3:].hex())
+    first = octets[0] ^ 0x02
+    return "%02x%02x%02xfffe%s" % (first, octets[1], octets[2], octets[3:].hex())
 
 
 def stable_iid(prefix, netid, mac):
@@ -167,8 +165,8 @@ def stable_iid(prefix, netid, mac):
     prefix = _hex(prefix, PREFIX_HEX)
     netid = _count(netid, 0, MAX_NETID)
     address = _mac(mac).replace(":", "")
-    digest = hashlib.sha256((prefix + address + "%04x" % netid).encode("ascii")).digest()
-    first = digest[0]
+    digest = hashlib.sha256((prefix + "%04x" % netid + address).encode("ascii")).digest()
+    first = digest[0] & 0xFD
     return "%02x" % first + digest[1:8].hex()
 
 
@@ -205,7 +203,7 @@ def lifecycle_at(state, elapsed):
     elapsed = _count(elapsed, 0, MAX_ELAPSED)
     if elapsed < state["dad_ms"]:
         return "tentative"
-    if elapsed <= state["preferred"]:
+    if elapsed < state["preferred"]:
         return "preferred"
     if elapsed < state["valid"]:
         return "deprecated"
@@ -241,16 +239,16 @@ def run_lifecycle(document, request, policy=DEFAULT_POLICY):
     if set(request) != {"host", "mode", "elapsed", "conflict"}:
         raise ValueError(ERROR)
     elapsed = _count(request["elapsed"], 0, MAX_ELAPSED)
-    conflict = bool(request["conflict"])
-    if not isinstance(conflict, bool):
+    if not isinstance(request["conflict"], bool):
         raise ValueError(ERROR)
+    conflict = request["conflict"]
     formed = form_address(state, _name(request["host"]), request["mode"])
-    if conflict and elapsed <= state["dad_ms"]:
+    if conflict and elapsed < state["dad_ms"]:
         return _reject("dad", "dad_conflict")
     state_name = lifecycle_at(state, elapsed)
     if state_name == "invalid":
         return _reject("lifetime", "address_expired")
-    if state_name == "deprecated" and policy == "loose":
+    if state_name == "deprecated" and policy == "strict":
         return _reject("emit", "deprecated_address")
     return {
         "state": state_name,
